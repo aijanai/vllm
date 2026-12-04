@@ -15,6 +15,8 @@ choice is made at model build time from measurements taken on this machine:
    the extra weight read time, weight = extra bytes per rank, capacity = what is
    left once the TP weights, the KV of VLLM_TP_REPLICATION_SESSIONS sessions and the
    activations are counted (or VLLM_TP_REPLICATION_BUDGET_GIB, if sessions are 0).
+   With VLLM_TP_REPLICATION_KV_OFFLOAD_GIB, replication may also push idle sessions'
+   KV to host RAM, each byte paying its reload when the session resumes.
 
 VLLM_TP_REPLICATION_PLAN can also name the layers ("dsa_attn:0-39,45;kind:...").
 Unset, models keep their per-model replication switches.
@@ -58,6 +60,8 @@ class Calibration:
     tp_weight_bytes: int | None = None
     # Paid once if any block is replicated (e.g. the canonical sparse top-k).
     fixed_cost_s: float | None = None
+    # Host-to-device copy bandwidth, measured when KV offload is on.
+    h2d_bytes_per_s: float = 0.0
 
 
 def merge_calibrations(cals: Iterable[Calibration]) -> Calibration:
@@ -67,8 +71,10 @@ def merge_calibrations(cals: Iterable[Calibration]) -> Calibration:
     gains = [c.layer_gain_s for c in cals if c.layer_gain_s is not None]
     weights = [c.tp_weight_bytes for c in cals if c.tp_weight_bytes is not None]
     fixed = [c.fixed_cost_s for c in cals if c.fixed_cost_s is not None]
+    h2d = [c.h2d_bytes_per_s for c in cals if c.h2d_bytes_per_s > 0]
     merged = Calibration(
         hbm_bytes_per_s=min(c.hbm_bytes_per_s for c in cals),
+        h2d_bytes_per_s=min(h2d) if h2d else 0.0,
         act_peak_bytes=max(acts) if acts else None,
         layer_gain_s=min(gains) if gains else None,
         tp_weight_bytes=max(weights) if weights else None,
@@ -91,21 +97,29 @@ def block_gain_s(block: Block, cal: Calibration) -> float:
 
 
 def solve(
-    blocks: list[Block], cal: Calibration, budget_bytes: int
+    blocks: list[Block],
+    cal: Calibration,
+    budget_bytes: int,
+    spill_bytes: int = 0,
+    spill_s_per_byte: float = 0.0,
 ) -> tuple[frozenset[tuple[str, int]], float, int]:
     """0/1 knapsack: blocks to replicate, seconds saved per step, bytes used.
 
-    Deterministic for equal inputs (ranks solve on their own and must agree).
+    Up to `spill_bytes` past the budget may be used at `spill_s_per_byte` each
+    (KV pushed to host RAM): the saving is net of it. Deterministic for equal
+    inputs (ranks solve on their own and must agree).
     """
     items = sorted(
         (b for b in blocks if block_gain_s(b, cal) > 0),
         key=lambda b: (b.kind, b.layer_idx),
     )
-    if not items or budget_bytes <= 0:
+    budget_bytes = max(budget_bytes, 0)
+    total = budget_bytes + max(spill_bytes, 0)
+    if not items or total <= 0:
         return frozenset(), 0.0, 0
     # Weights in units of `quantum` bytes, rounded up so the plan never overshoots.
-    quantum = max(1 << 20, budget_bytes // 4096)
-    cap = budget_bytes // quantum
+    quantum = max(1 << 20, total // 4096)
+    cap = total // quantum
     weights = [math.ceil(b.extra_bytes / quantum) for b in items]
     best = [0.0] * (cap + 1)
     took = [[False] * (cap + 1) for _ in items]
@@ -115,22 +129,36 @@ def solve(
             if best[c - w] + g > best[c]:
                 best[c] = best[c - w] + g
                 took[i][c] = True
-    chosen, c = [], cap
+
+    # The spill cost is linear past the budget: pick the best capacity net of it
+    # (charged on the rounded-up capacity, so never underestimated).
+    def net(c: int) -> float:
+        return best[c] - max(0, c * quantum - budget_bytes) * spill_s_per_byte
+
+    c = max(range(cap + 1), key=lambda c: (net(c), -c))
+    chosen = []
     for i in range(len(items) - 1, -1, -1):
         if took[i][c]:
             chosen.append(items[i])
             c -= weights[i]
-    saved = sum(block_gain_s(b, cal) for b in chosen)
     used = sum(b.extra_bytes for b in chosen)
+    saved = sum(block_gain_s(b, cal) for b in chosen)
+    saved -= max(0, used - budget_bytes) * spill_s_per_byte
     return frozenset((b.kind, b.layer_idx) for b in chosen), saved, used
 
 
 def solve_with_fixed_cost(
-    blocks: list[Block], cal: Calibration, budget_bytes: int
+    blocks: list[Block],
+    cal: Calibration,
+    budget_bytes: int,
+    spill_bytes: int = 0,
+    spill_s_per_byte: float = 0.0,
 ) -> tuple[frozenset[tuple[str, int]], float, int]:
     """`solve`, then replicate nothing unless the plan beats the fixed cost that
     replicating anything pays (`cal.fixed_cost_s`); the saving is net of it."""
-    chosen, saved, used = solve(blocks, cal, budget_bytes)
+    chosen, saved, used = solve(
+        blocks, cal, budget_bytes, spill_bytes, spill_s_per_byte
+    )
     fixed = cal.fixed_cost_s or 0.0
     if chosen and saved <= fixed:
         logger.info(
@@ -163,6 +191,10 @@ def parse_spec(spec: str) -> dict[str, set[int]]:
 # Decisions of this process: kind -> layers to replicate.
 _plan: dict[str, set[int]] = {}
 _budget_used: int = 0
+
+
+def _spilled() -> int:
+    return _assumed.get("spilled", 0)
 
 
 def mode() -> str:
@@ -238,6 +270,7 @@ def memory_budget(
             kv / 2**30,
         )
         kv = fixed_kv
+        _assumed["kv_fixed"] = 1
     mbt = vllm_config.scheduler_config.max_num_batched_tokens
     act = (
         act_bytes
@@ -245,7 +278,10 @@ def memory_budget(
         else (ACT_FIXED_GIB + ACT_PER_KTOK_GIB * mbt / 1024) * 2**30
     )
     budget = int(usable - weights - kv - act)
-    _assumed.update(act_bytes=int(act), kv_bytes=int(kv), sessions=sessions)
+    # KV that earlier plans pushed to host RAM is not on the GPU.
+    _assumed.update(
+        act_bytes=int(act), kv_bytes=int(kv) - _spilled(), sessions=sessions
+    )
     _assumed["tokens"] = tokens
     logger.info(
         "TP replication budget: %.2f GiB usable - %.2f GiB TP weights (%s) - %.2f "
@@ -307,6 +343,40 @@ def draft_memory(
 
 # What the budget assumed, checked once vLLM has profiled the real model.
 _assumed: dict[str, int] = {}
+
+
+def kv_spill(cal: Calibration) -> tuple[int, float]:
+    """Idle sessions' KV bytes per rank that replication may push to host RAM,
+    and the cost of each in the objective's seconds.
+
+    Of the VLLM_TP_REPLICATION_SESSIONS sessions, the DECODE_BS running ones keep
+    their KV on the GPU; the idle ones may hold theirs in the host pool
+    (VLLM_TP_REPLICATION_KV_OFFLOAD_GIB per rank, e.g. vLLM's KV offloading). A
+    request then finds its session's KV on the host with probability spilled /
+    idle KV and reloads all of it: spilled / ((sessions - running) x H2D
+    bandwidth) seconds per request.
+    """
+    gib = envs.VLLM_TP_REPLICATION_KV_OFFLOAD_GIB
+    sessions = envs.VLLM_TP_REPLICATION_SESSIONS
+    running = max(envs.VLLM_TP_REPLICATION_DECODE_BS, 1)
+    if gib <= 0 or sessions <= running or not _assumed or "kv_fixed" in _assumed:
+        return 0, 0.0
+    if cal.h2d_bytes_per_s <= 0:
+        return 0, 0.0
+    if _objective.startswith("request"):
+        requests_per_unit = 1.0
+    elif osl := envs.VLLM_TP_REPLICATION_OSL:
+        # Per decode step: a request spans OSL / (1 + accepted) steps.
+        requests_per_unit = (1 + max(envs.VLLM_TP_REPLICATION_SPEC_ACCEPT, 0)) / osl
+    else:
+        logger.info(
+            "TP replication: KV offload not modeled without VLLM_TP_REPLICATION_OSL."
+        )
+        return 0, 0.0
+    idle = (_assumed["kv_bytes"] + _spilled()) * (sessions - running) // sessions
+    spill = min(int(gib * 2**30), idle)
+    cost = requests_per_unit / ((sessions - running) * cal.h2d_bytes_per_s)
+    return spill, cost
 
 
 def check_after_profile(reserve_bytes: int, kv_available_bytes: int) -> None:
@@ -430,7 +500,23 @@ def plan_blocks(
         )
         - _budget_used
     )
-    chosen, saved, used = solve_with_fixed_cost(blocks, cal, budget)
+    spill, spill_cost = kv_spill(cal)
+    chosen, saved, used = solve_with_fixed_cost(
+        blocks, cal, budget, max(spill - _spilled(), 0), spill_cost
+    )
+    spilled = max(0, used - max(budget, 0))
+    if spilled:
+        # The GPU now holds that much less KV: the profile check expects it.
+        _assumed["kv_bytes"] -= spilled
+        _assumed["spilled"] = _spilled() + spilled
+        logger.info(
+            "TP replication plan: %.2f GiB of idle sessions' KV goes to host RAM, "
+            "%.1f us of reloads per %s at %.1f GB/s H2D.",
+            spilled / 2**30,
+            spilled * spill_cost * 1e6,
+            _objective,
+            cal.h2d_bytes_per_s / 1e9,
+        )
     _budget_used += used
     for kind, idx in chosen:
         _plan.setdefault(kind, set()).add(idx)
@@ -615,10 +701,14 @@ def agree(cal: Calibration) -> Calibration:
 
 
 def calibrate(ar_sizes: list[int], iters: int = 50) -> Calibration:
-    """Measure the TP all-reduce at `ar_sizes` bytes and the HBM bandwidth."""
+    """Measure the TP all-reduce at `ar_sizes` bytes and the HBM bandwidth (and
+    the host-to-device bandwidth when KV offload is on)."""
     return Calibration(
         ar_s={s: _time_allreduce(s, iters) for s in ar_sizes},
         hbm_bytes_per_s=_hbm_bandwidth(),
+        h2d_bytes_per_s=(
+            _h2d_bandwidth() if envs.VLLM_TP_REPLICATION_KV_OFFLOAD_GIB > 0 else 0.0
+        ),
     )
 
 
@@ -656,6 +746,13 @@ def _time_allreduce(nbytes: int, iters: int) -> float:
     except Exception as e:  # Some communicators cannot be captured here.
         logger.warning("TP replication: AR timed eagerly, graph capture failed: %s", e)
         return _time_events(lambda: tp.all_reduce(x), iters)
+
+
+def _h2d_bandwidth(nbytes: int = 1 << 28) -> float:
+    """Pinned host-to-device copy bandwidth in bytes/s."""
+    src = torch.empty(nbytes, dtype=torch.uint8, pin_memory=True)
+    dst = torch.empty(nbytes, dtype=torch.uint8, device="cuda")
+    return nbytes / _time_events(lambda: dst.copy_(src, non_blocking=True), 10)
 
 
 def _hbm_bandwidth(nbytes: int = 1 << 28) -> float:
