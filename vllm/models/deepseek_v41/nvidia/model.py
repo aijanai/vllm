@@ -30,6 +30,7 @@ from vllm.model_executor.kernels.mhc.tilelang import (
     mhc_pre_delayed_tilelang,
 )
 from vllm.model_executor.kernels.mhc.triton import hc_collapse_triton
+from vllm.model_executor.layers import tp_replication_planner
 from vllm.model_executor.layers.fused_moe import (
     fused_moe_make_expert_params_mapping,
 )
@@ -45,6 +46,8 @@ from vllm.model_executor.layers.fused_moe.runner.moe_runner import _unpack
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization import QuantizationConfig
+from vllm.model_executor.layers.tp_replication import log_tp_replication
+from vllm.model_executor.layers.tp_replication_planner import should_replicate
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -85,7 +88,11 @@ from vllm.models.deepseek_v4.nvidia.model import (
 from vllm.models.deepseek_v4.nvidia.model import (
     DeepseekV4MoE as DeepseekV4MoEBase,
 )
-from vllm.models.deepseek_v41.attention import DeepseekV4Attention
+from vllm.models.deepseek_v41.attention import (
+    DeepseekV4Attention,
+    _indexer_k_cache_head_dim,
+    _indexer_uses_fp4,
+)
 from vllm.models.deepseek_v41.decoder_replay_layers import DecoderReplayLayers
 from vllm.models.deepseek_v41.nvidia.flash_mla_mega_attn import (
     DeepseekV4MegaAttnAttention,
@@ -221,6 +228,77 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
         assert shared_output is not None
         assert isinstance(routed, UnfinalizedMoEOutput)
         return MoEOutput(routed=routed, shared_output=shared_output)
+
+
+def _kv_bytes_per_token(
+    first: "DeepseekV4DecoderLayer", vllm_config: VllmConfig, end: int
+) -> tuple[int, int]:
+    """KV cache bytes per token: (layers `first`..`end`, one uncompressed source).
+
+    Only kv sources hold compressed records and indexer keys; sliding-window
+    caches do not grow. Replication does not change it: the compressed latent
+    is whole on every rank.
+    """
+    config = vllm_config.model_config.hf_config
+    attn = first.attn
+    record = (
+        attn.compressed_bytes_per_token
+        if attn._uses_fp8_ds_mla_layout()
+        else attn.head_dim * attn.kv_cache_torch_dtype.itemsize
+    )
+    keys = _indexer_k_cache_head_dim(
+        config.index_head_dim, _indexer_uses_fp4(vllm_config)
+    )
+    ratios = getattr(config, "compress_ratios", None) or ()
+    index_sources = set(getattr(config, "index_source_layer_ids", None) or ())
+    total = 0.0
+    for i in set(getattr(config, "kv_source_layer_ids", None) or ()):
+        if first.layer_idx <= i < end and i < len(ratios) and ratios[i] > 0:
+            total += (record + (keys if i in index_sources else 0)) / ratios[i]
+    return int(total), record + keys
+
+
+def _plan_dsv41_mixer_replication(
+    vllm_config: VllmConfig, first: "DeepseekV4DecoderLayer", end: int
+) -> None:
+    """Offer this PP stage's attention mixers after `first` to the planner.
+
+    `first` is built plain TP and sizes the rest: its head-sharded projections
+    give the extra bytes of a replicated mixer.
+    """
+    tp = get_tensor_model_parallel_world_size()
+    pc = vllm_config.parallel_config
+    if (
+        tp == 1
+        or tp_replication_planner.mode() != "auto"
+        or first.use_sequence_parallel
+        or vllm_config.lora_config is not None
+        or pc.enable_expert_parallel
+        or pc.decode_context_parallel_size > 1
+        or pc.prefill_context_parallel_size > 1
+    ):
+        return
+    attn = first.attn
+    shard = sum(
+        p.numel() * p.element_size()
+        for proj in (attn.wq_b, attn.wo_a, attn.wo_b)
+        for p in proj.parameters()
+    )
+    start = first.layer_idx
+    itemsize = torch.get_default_dtype().itemsize
+    sc = vllm_config.speculative_config
+    verify = 1 + (sc.num_speculative_tokens if sc is not None else 0)
+    ar_bytes = (
+        envs.VLLM_TP_REPLICATION_DECODE_BS * verify * first.hidden_size * itemsize
+    )
+    tp_replication_planner.plan_blocks(
+        [
+            tp_replication_planner.Block("dsv41_mixer", i, shard * (tp - 1), ar_bytes)
+            for i in range(start + 1, end)
+        ],
+        vllm_config,
+        *_kv_bytes_per_token(first, vllm_config, end),
+    )
 
 
 def _select_dsv4_attn_cls(vllm_config: VllmConfig) -> type[DeepseekV4Attention]:
@@ -396,7 +474,10 @@ class DeepseekV4DecoderLayer(nn.Module):
         )
         self.use_sequence_parallel = _use_sequence_parallel(vllm_config)
         # Replicated mixer: attention runs whole on every TP rank, no reduce after it.
-        self.replicate_mixer = envs.VLLM_DSV41_REPLICATE_MIXER
+        self.layer_idx = extract_layer_index(prefix)
+        self.replicate_mixer = should_replicate(
+            "dsv41_mixer", self.layer_idx, envs.VLLM_DSV41_REPLICATE_MIXER
+        )
         if self.replicate_mixer:
             # Nothing re-syncs ranks after a replicated block: autotune must agree.
             from vllm.triton_utils.tp_synced_autotune import install
@@ -1031,9 +1112,13 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         # ranks to belong to one NVLink domain. Collective: run before layers.
         self.run_gemm_rs = maybe_init_gemm_rs(vllm_config, self.use_sequence_parallel)
 
-        self.start_layer, self.end_layer, self.layers = make_layers(
-            config.num_hidden_layers,
-            lambda prefix: DeepseekV4DecoderLayer(
+        pp = get_pp_group()
+        stage_start, stage_end = get_pp_indices(
+            config.num_hidden_layers, pp.rank_in_group, pp.world_size
+        )
+
+        def build_layer(prefix: str) -> DeepseekV4DecoderLayer:
+            layer = DeepseekV4DecoderLayer(
                 vllm_config,
                 prefix=prefix,
                 topk_indices_buffer=self.topk_indices_buffer,
@@ -1044,9 +1129,17 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 run_gemm_rs=self.run_gemm_rs,
                 mhc_stream=mhc_stream,
                 fuse_mhc_all_reduce=self.fuse_mhc_all_reduce,
-            ),
-            prefix=f"{prefix}.layers",
+            )
+            if layer.layer_idx == stage_start:
+                _plan_dsv41_mixer_replication(vllm_config, layer, stage_end)
+            return layer
+
+        self.start_layer, self.end_layer, self.layers = make_layers(
+            config.num_hidden_layers, build_layer, prefix=f"{prefix}.layers"
         )
+        stage = self.layers[self.start_layer : self.end_layer]
+        if any(layer.replicate_mixer for layer in stage):
+            log_tp_replication("DeepSeek-V4.1 attention mixer", stage, ("attn",))
         if self.pipeline_relay is not None:
             self.pipeline_relay.configure(
                 self.layers[self.start_layer].attn, vllm_config

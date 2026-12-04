@@ -203,10 +203,13 @@ class DeepseekV4MegaAttnAttention(DeepseekV4FlashMLAAttention):
         config = getattr(config, "text_config", config)
         n_heads = getattr(config, "num_attention_heads", 0) or 0
         n_groups = getattr(config, "o_groups", 0) or 0
-        # A replicated mixer keeps every head on every rank.
+        # A replicated mixer keeps every head on every rank. Under a plan the
+        # layers mix, and serving TP implies serving whole heads (same ratio).
+        from vllm.model_executor.layers import tp_replication_planner
+
         tp_size = (
             1
-            if envs.VLLM_DSV41_REPLICATE_MIXER
+            if envs.VLLM_DSV41_REPLICATE_MIXER and not tp_replication_planner.mode()
             else vllm_config.parallel_config.tensor_parallel_size
         )
         if n_heads % tp_size or n_groups % tp_size:

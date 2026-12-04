@@ -81,6 +81,8 @@ def uses_checked_flashinfer(feature: str) -> bool:
 
 def unsupported(vllm_config: VllmConfig) -> list[str]:
     """Every requirement of the specialized decode this deployment misses."""
+    from vllm.model_executor.layers import tp_replication_planner
+
     parallel = vllm_config.parallel_config
     attention = vllm_config.attention_config
     spec = vllm_config.speculative_config
@@ -130,7 +132,9 @@ def unsupported(vllm_config: VllmConfig) -> list[str]:
             and not envs.VLLM_BATCH_INVARIANT
         ),
         # The executor shards attention heads across TP ranks.
-        "VLLM_DSV41_REPLICATE_MIXER unset": not envs.VLLM_DSV41_REPLICATE_MIXER,
+        "VLLM_DSV41_REPLICATE_MIXER and VLLM_TP_REPLICATION_PLAN unset": (
+            not envs.VLLM_DSV41_REPLICATE_MIXER and not tp_replication_planner.mode()
+        ),
         "DeepGEMM and NVLink multicast for the fused all-reduce + mHC": (
             supports_mhc_overlap(vllm_config) and supports_mhc_all_reduce(vllm_config)
         ),
