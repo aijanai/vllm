@@ -4,12 +4,20 @@ import typing
 from collections.abc import Callable, Iterable
 from itertools import islice
 
+import regex as re
 import torch
 
 import vllm.envs as envs
 from vllm.config import VllmConfig
-from vllm.distributed import get_pp_group, tensor_model_parallel_all_reduce
+from vllm.distributed import (
+    get_pp_group,
+    get_tensor_model_parallel_world_size,
+    tensor_model_parallel_all_reduce,
+)
+from vllm.distributed.utils import get_pp_indices
 from vllm.forward_context import get_forward_context, is_forward_context_available
+from vllm.model_executor.layers import tp_replication_planner
+from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.layers.fused_embed_norm import (
     fused_embed_norm,
     has_full_vocab_on_rank,
@@ -20,6 +28,8 @@ from vllm.model_executor.layers.fused_moe import (
     fused_moe_make_expert_params_mapping,
 )
 from vllm.model_executor.layers.layernorm import RMSNorm
+from vllm.model_executor.layers.tp_replication import log_tp_replication
+from vllm.model_executor.layers.tp_replication_planner import should_replicate
 from vllm.model_executor.model_loader.weight_utils import (
     default_weight_loader,
     maybe_remap_kv_scale_name,
@@ -32,6 +42,7 @@ from vllm.model_executor.models.deepseek_v2 import (
 )
 from vllm.model_executor.models.utils import (
     PPMissingLayer,
+    compute_skip_topk_layers,
     copy_pp_buffers,
     is_pp_missing_parameter,
     make_empty_intermediate_tensors_factory,
@@ -56,6 +67,103 @@ from vllm.v1.attention.backends.mla.index_group import (
 from .glm52_low_latency_gemm import enable_glm52_low_latency_gemm
 
 
+def _dsa_replication_supported(parallel_config) -> bool:
+    return not (
+        parallel_config.use_sequence_parallel_moe
+        or parallel_config.enable_expert_parallel
+        or parallel_config.decode_context_parallel_size > 1
+        or parallel_config.prefill_context_parallel_size > 1
+    )
+
+
+def _kv_bytes_per_token(
+    layer: torch.nn.Module, vllm_config: VllmConfig
+) -> tuple[int, int]:
+    """KV cache bytes per token of `layer`: (MLA latent, indexer keys)."""
+    mla = indexer = 0
+    for name, m in layer.named_modules():
+        if isinstance(m, AttentionLayerBase):
+            cfg = m.get_kv_cache_config(vllm_config)
+            if cfg is not None:
+                nbytes = cfg.spec.page_size_bytes // cfg.spec.block_size
+                if "indexer" in name:
+                    indexer += nbytes
+                else:
+                    mla += nbytes
+    return mla, indexer
+
+
+def _plan_dsa_attn_replication(
+    vllm_config: VllmConfig, first: "DeepseekV32DecoderLayer", end: int
+) -> None:
+    """Offer this PP stage's sparse-MLA layers after `first` to the planner.
+
+    `first` is built plain TP and sizes the rest: its shards give the extra bytes
+    of a replicated layer, and its caches the KV per token, which replication does
+    not change (the MLA latent is whole on every rank either way). Only layers
+    that build their own indexer (not in compute_skip_topk_layers) hold indexer
+    keys.
+    """
+    tp = get_tensor_model_parallel_world_size()
+    if (
+        tp == 1
+        or tp_replication_planner.mode() != "auto"
+        or not _dsa_replication_supported(vllm_config.parallel_config)
+    ):
+        return
+    attn = first.self_attn
+    shard = sum(
+        p.numel() * p.element_size()
+        for proj in (attn.kv_b_proj, attn.q_b_proj, attn.o_proj)
+        for p in proj.parameters()
+    )
+    start = first.layer_idx
+    mla, indexer = _kv_bytes_per_token(first, vllm_config)
+    shared_topk = compute_skip_topk_layers(vllm_config.model_config.hf_config)
+    # The loader builds the model under its activation dtype.
+    itemsize = torch.get_default_dtype().itemsize
+    sc = vllm_config.speculative_config
+    verify = 1 + (sc.num_speculative_tokens if sc is not None else 0)
+    ar_bytes = (
+        envs.VLLM_TP_REPLICATION_DECODE_BS * verify * first.hidden_size * itemsize
+    )
+    tp_replication_planner.plan_blocks(
+        [
+            tp_replication_planner.Block("dsa_attn", i, shard * (tp - 1), ar_bytes)
+            for i in range(start + 1, end)
+        ],
+        vllm_config,
+        mla * (end - start)
+        + indexer * sum(1 for i in range(start, end) if i not in shared_topk),
+        mla + indexer,
+    )
+
+
+_LAYER_IDX = re.compile(r"(?:^|\.)layers\.(\d+)\.")
+
+
+def _beyond_built_layers(config, name: str) -> bool:
+    """Whether checkpoint weight `name` is in a layer this model does not build:
+    MTP layers, or every layer past a cut `num_hidden_layers`."""
+    m = _LAYER_IDX.search(name)
+    return m is not None and int(m.group(1)) >= config.num_hidden_layers
+
+
+def _disable_shardq(layers) -> None:
+    """Turn ShardQ off on every layer once any attention is replicated.
+
+    The MLA and indexer metadata builders enable ShardQ for a whole KV group if
+    any layer uses it, and replicated layers cannot read its token-sharded
+    layout: a mixed plan corrupts long prefills.
+    """
+    for layer in layers:
+        attn = layer.self_attn
+        attn.use_shardq = False
+        indexer_op = getattr(getattr(attn, "indexer", None), "indexer_op", None)
+        if indexer_op is not None:
+            indexer_op.k_cache.use_shardq = False
+
+
 class DeepseekV32DecoderLayer(torch.nn.Module):
     def __init__(
         self,
@@ -78,7 +186,9 @@ class DeepseekV32DecoderLayer(torch.nn.Module):
         self.layer_idx = layer_idx
         self.use_mha = False
         self.use_sequence_parallel = parallel_config.use_sequence_parallel_moe
-        self.replicate_attn = envs.VLLM_DSA_REPLICATE_ATTN
+        self.replicate_attn = should_replicate(
+            "dsa_attn", layer_idx, envs.VLLM_DSA_REPLICATE_ATTN
+        )
         if self.replicate_attn:
             # Nothing re-syncs ranks after a replicated block: autotune must agree.
             from vllm.triton_utils.tp_synced_autotune import install
@@ -92,14 +202,9 @@ class DeepseekV32DecoderLayer(torch.nn.Module):
             )
 
             require_deterministic_sparse_topk("VLLM_DSA_REPLICATE_ATTN")
-        if self.replicate_attn and (
-            parallel_config.use_sequence_parallel_moe
-            or parallel_config.enable_expert_parallel
-            or parallel_config.decode_context_parallel_size > 1
-            or parallel_config.prefill_context_parallel_size > 1
-        ):
+        if self.replicate_attn and not _dsa_replication_supported(parallel_config):
             raise NotImplementedError(
-                "VLLM_DSA_REPLICATE_ATTN is not supported with expert parallelism, "
+                "Replicated DSA attention is not supported with expert parallelism, "
                 "sequence-parallel MoE or decode/prefill context parallelism."
             )
 
@@ -246,16 +351,37 @@ class DeepseekV32Model(torch.nn.Module):
         # The fused embed+norm gather needs the full table on-rank.
         self.replicated_embed = has_full_vocab_on_rank(self.embed_tokens)
 
-        self.start_layer, self.end_layer, self.layers = make_layers(
-            config.num_hidden_layers,
-            lambda prefix: DeepseekV32DecoderLayer(
+        pp = get_pp_group()
+        stage_start, stage_end = get_pp_indices(
+            config.num_hidden_layers, pp.rank_in_group, pp.world_size
+        )
+
+        def build_layer(prefix: str) -> DeepseekV32DecoderLayer:
+            layer = DeepseekV32DecoderLayer(
                 vllm_config=vllm_config,
                 prefix=prefix,
                 topk_indices_buffer=self.topk_indices_buffer,
                 index_group_builder=index_group_builder,
-            ),
-            prefix=f"{prefix}.layers",
+            )
+            if layer.layer_idx == stage_start:
+                _plan_dsa_attn_replication(vllm_config, layer, stage_end)
+            return layer
+
+        self.start_layer, self.end_layer, self.layers = make_layers(
+            config.num_hidden_layers, build_layer, prefix=f"{prefix}.layers"
         )
+        if any(
+            layer.replicate_attn
+            for layer in self.layers[self.start_layer : self.end_layer]
+        ):
+            log_tp_replication(
+                "sparse MLA attention",
+                self.layers[self.start_layer : self.end_layer],
+                ("self_attn",),
+                # Both are built whole in plain TP too.
+                skip=("wk_weights_proj", "fused_qkv_a_proj"),
+            )
+            _disable_shardq(self.layers[self.start_layer : self.end_layer])
         speculative_config = vllm_config.speculative_config
         # Preserve LoRA's global row mapping and auxiliary-state layouts.
         self.shardq_sequence_parallel = (
@@ -415,6 +541,8 @@ class DeepseekV32Model(torch.nn.Module):
         for name, loaded_weight in weights:
             if "rotary_emb.inv_freq" in name:
                 continue
+            if _beyond_built_layers(self.config, name):
+                continue
             # MTP / nextn layers are loaded by the MTP model, not here.
             if get_spec_layer_idx_from_weight_name(self.config, name) is not None:
                 continue
@@ -496,6 +624,10 @@ class DeepseekV32ForCausalLM(DeepseekV2ForCausalLM):
         super().__init__(vllm_config=vllm_config, prefix=prefix)
         if self.config.model_type == "glm_moe_dsa":
             enable_glm52_low_latency_gemm(self, vllm_config.model_config.dtype)
+
+    def is_unused_checkpoint_weight(self, name: str) -> bool:
+        # Lets the loader skip those shards and tensors without reading them.
+        return _beyond_built_layers(self.config, name)
 
     def set_moe_parameters(self):
         # Same as the base, but keyed on the MoE block type rather than the
