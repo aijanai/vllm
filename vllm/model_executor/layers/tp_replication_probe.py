@@ -23,8 +23,8 @@ measures, the others add --headless):
 
     python -m vllm.model_executor.layers.tp_replication_probe -- <vllm serve args>
 
-The result is a JSON file; the server reads it from VLLM_TP_REPLICATION_PROBE_RESULT.
-`vllm serve` runs the probe itself under VLLM_TP_REPLICATION_PROBE=1 (single node).
+The result is a JSON file; the server reads it from VLLM_KNAPSACK_PROBE_RESULT.
+`vllm serve` runs the probe itself under VLLM_KNAPSACK_PROBE=1 (single node).
 """
 
 import argparse
@@ -71,7 +71,7 @@ def config_fields(vllm_config) -> dict:
 def record_after_profile(worker, reserve_bytes: int) -> None:
     """In a probe server, write this rank's memory: the reserve besides weights
     and KV, and the weights split into decoder layers and the rest."""
-    out = os.environ.get("VLLM_TP_REPLICATION_PROBE_OUT")
+    out = os.environ.get("VLLM_KNAPSACK_PROBE_OUT")
     if not out:
         return
     import torch.nn as nn
@@ -100,8 +100,8 @@ def record_after_profile(worker, reserve_bytes: int) -> None:
 
 
 def load_result(vllm_config) -> dict | None:
-    """The probe result named by VLLM_TP_REPLICATION_PROBE_RESULT, if it matches."""
-    path = envs.VLLM_TP_REPLICATION_PROBE_RESULT
+    """The probe result named by VLLM_KNAPSACK_PROBE_RESULT, if it matches."""
+    path = envs.VLLM_KNAPSACK_PROBE_RESULT
     if not path or not os.path.exists(path):
         return None
     with open(path) as f:
@@ -214,15 +214,15 @@ def _variant_env(variant: str, layers: int, out: str = "") -> dict:
     return dict(
         os.environ,
         # Decoder layers only: the "auto" plan never replicates MTP layers.
-        VLLM_TP_REPLICATION_PLAN=(
+        VLLM_KNAPSACK_PLAN=(
             f"*:0-{layers - 1}" if variant == "rep" else REPLICATE_NONE
         ),
         # "tpdet" is plain TP paying the canonical sparse top-k that any
         # replication turns on process-wide; "*_noshardq" runs without ShardQ,
         # which any replication turns off. "rep" gets both by itself.
         VLLM_DETERMINISTIC_SPARSE_TOPK="1" if variant.startswith("tpdet") else "0",
-        VLLM_TP_REPLICATION_PROBE="0",
-        VLLM_TP_REPLICATION_PROBE_OUT=out,
+        VLLM_KNAPSACK_PROBE="0",
+        VLLM_KNAPSACK_PROBE_OUT=out,
         VLLM_TRITON_SYNC_AUTOTUNE_TP="1",
     )
 
@@ -397,11 +397,11 @@ def main(argv: list[str] | None = None) -> str:
     serve_args = argv[split + 1 :]
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     p.add_argument("--layers", type=int, default=8, help="decoder layers to build")
-    p.add_argument("--decode-bs", type=int, default=envs.VLLM_TP_REPLICATION_DECODE_BS)
+    p.add_argument("--decode-bs", type=int, default=envs.VLLM_KNAPSACK_DECODE_BS)
     p.add_argument(
         "--ctx",
         type=int,
-        default=envs.VLLM_TP_REPLICATION_SESSION_TOKENS or 2048,
+        default=envs.VLLM_KNAPSACK_SESSION_TOKENS or 2048,
         help="context tokens of each decoding request",
     )
     p.add_argument("--rounds", type=int, default=5, help="timed samples per bench")

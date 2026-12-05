@@ -124,9 +124,7 @@ def _plan_dsa_attn_replication(
     itemsize = torch.get_default_dtype().itemsize
     sc = vllm_config.speculative_config
     verify = 1 + (sc.num_speculative_tokens if sc is not None else 0)
-    ar_bytes = (
-        envs.VLLM_TP_REPLICATION_DECODE_BS * verify * first.hidden_size * itemsize
-    )
+    ar_bytes = envs.VLLM_KNAPSACK_DECODE_BS * verify * first.hidden_size * itemsize
     tp_replication_planner.plan_blocks(
         [
             tp_replication_planner.Block("dsa_attn", i, shard * (tp - 1), ar_bytes)
@@ -187,7 +185,7 @@ class DeepseekV32DecoderLayer(torch.nn.Module):
         self.use_mha = False
         self.use_sequence_parallel = parallel_config.use_sequence_parallel_moe
         self.replicate_attn = should_replicate(
-            "dsa_attn", layer_idx, envs.VLLM_DSA_REPLICATE_ATTN
+            "dsa_attn", layer_idx, envs.VLLM_KNAPSACK_DSA_ATTN
         )
         if self.replicate_attn:
             # Nothing re-syncs ranks after a replicated block: autotune must agree.
@@ -201,7 +199,7 @@ class DeepseekV32DecoderLayer(torch.nn.Module):
                 require_deterministic_sparse_topk,
             )
 
-            require_deterministic_sparse_topk("VLLM_DSA_REPLICATE_ATTN")
+            require_deterministic_sparse_topk("VLLM_KNAPSACK_DSA_ATTN")
         if self.replicate_attn and not _dsa_replication_supported(parallel_config):
             raise NotImplementedError(
                 "Replicated DSA attention is not supported with expert parallelism, "
