@@ -624,7 +624,8 @@ class DeepseekV32ForCausalLM(DeepseekV2ForCausalLM):
             enable_glm52_low_latency_gemm(self, vllm_config.model_config.dtype)
 
     def is_unused_checkpoint_weight(self, name: str) -> bool:
-        # Lets the loader skip those shards and tensors without reading them.
+        # Lets the loader skip shards holding only these, without reading them;
+        # load_weights drops the rest.
         return _beyond_built_layers(self.config, name)
 
     def set_moe_parameters(self):

@@ -444,7 +444,6 @@ def test_cut_model_skips_layers_it_does_not_build(tmp_path):
 
     from vllm.model_executor.model_loader.weight_utils import (
         filter_safetensors_files_by_weight_name,
-        safetensors_weights_iterator,
     )
     from vllm.models.deepseek_v32.nvidia.model import _beyond_built_layers
 
@@ -461,14 +460,8 @@ def test_cut_model_skips_layers_it_does_not_build(tmp_path):
     save_file(
         {"model.layers.3.w": torch.zeros(1), "model.layers.4.w": torch.ones(1)}, b
     )
+    # Whole shards only: load_weights drops the rest (layer 5 in shard a).
     assert filter_safetensors_files_by_weight_name([a, b], unused) == [a]
-    names = [
-        n
-        for n, _ in safetensors_weights_iterator(
-            [a], False, None, is_unused_weight=unused
-        )
-    ]
-    assert names == ["model.layers.0.w"]
 
 
 def test_draft_memory_of_mtp_layers():
