@@ -232,6 +232,17 @@ if TYPE_CHECKING:
     VLLM_KIMI_K3_GEMM_AR: bool = True
     VLLM_ENABLE_GEMM_RS: bool = False
     VLLM_KNAPSACK_DSV41_MIXER: bool = False
+    VLLM_KNAPSACK_PLAN: str = ""
+    VLLM_KNAPSACK_PROBE: bool = False
+    VLLM_KNAPSACK_PROBE_RESULT: str = ""
+    VLLM_KNAPSACK_SESSIONS: int = 0
+    VLLM_KNAPSACK_SESSION_TOKENS: int = 0
+    VLLM_KNAPSACK_DECODE_BS: int = 1
+    VLLM_KNAPSACK_ISL: int = 0
+    VLLM_KNAPSACK_OSL: int = 0
+    VLLM_KNAPSACK_SPEC_ACCEPT: float = 0.0
+    VLLM_KNAPSACK_BUDGET_GIB: float = 0.0
+    VLLM_KNAPSACK_KV_OFFLOAD_GIB: float = 0.0
     VLLM_BLOCKSCALE_FP8_GEMM_FLASHINFER: bool = True
     VLLM_USE_FLASHINFER_MOE_INT4: bool = False
     VLLM_USE_LOCALITY_DOMAINS: bool = False
@@ -1793,6 +1804,34 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (no attention all-reduce); MoE stays tensor-parallel. For TP over slow links.
     "VLLM_KNAPSACK_DSV41_MIXER": lambda: bool(
         int(os.getenv("VLLM_KNAPSACK_DSV41_MIXER", "0"))
+    ),
+    # Per-layer replication (online planner): "auto" picks the layers from the
+    # probe and the memory budget; "kind:0-3,7;..." names them. Unset: the
+    # per-model switches apply.
+    "VLLM_KNAPSACK_PLAN": lambda: os.getenv("VLLM_KNAPSACK_PLAN", ""),
+    # `vllm serve` first runs the probe unless a result for the same arguments
+    # exists (single node). The result is the JSON the "auto" plan reads.
+    "VLLM_KNAPSACK_PROBE": lambda: bool(int(os.getenv("VLLM_KNAPSACK_PROBE", "0"))),
+    "VLLM_KNAPSACK_PROBE_RESULT": lambda: os.getenv("VLLM_KNAPSACK_PROBE_RESULT", ""),
+    # Load the "auto" plan sizes memory and weighs gains for: resident sessions,
+    # tokens per session (0: max_model_len), decode batch, new prompt and output
+    # tokens per request, mean accepted draft tokens per verify step. Without
+    # sessions, a fixed budget in GiB. KV_OFFLOAD_GIB: host RAM per rank for KV.
+    "VLLM_KNAPSACK_SESSIONS": lambda: int(os.getenv("VLLM_KNAPSACK_SESSIONS", "0")),
+    "VLLM_KNAPSACK_SESSION_TOKENS": lambda: int(
+        os.getenv("VLLM_KNAPSACK_SESSION_TOKENS", "0")
+    ),
+    "VLLM_KNAPSACK_DECODE_BS": lambda: int(os.getenv("VLLM_KNAPSACK_DECODE_BS", "1")),
+    "VLLM_KNAPSACK_ISL": lambda: int(os.getenv("VLLM_KNAPSACK_ISL", "0")),
+    "VLLM_KNAPSACK_OSL": lambda: int(os.getenv("VLLM_KNAPSACK_OSL", "0")),
+    "VLLM_KNAPSACK_SPEC_ACCEPT": lambda: float(
+        os.getenv("VLLM_KNAPSACK_SPEC_ACCEPT", "0")
+    ),
+    "VLLM_KNAPSACK_BUDGET_GIB": lambda: float(
+        os.getenv("VLLM_KNAPSACK_BUDGET_GIB", "0")
+    ),
+    "VLLM_KNAPSACK_KV_OFFLOAD_GIB": lambda: float(
+        os.getenv("VLLM_KNAPSACK_KV_OFFLOAD_GIB", "0")
     ),
     # Allow use of FlashInfer FP8 block-scale GEMM for linear layers.
     # This uses TensorRT-LLM kernels and requires SM90+ (Hopper).
