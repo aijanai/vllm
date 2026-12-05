@@ -132,8 +132,8 @@ def unsupported(vllm_config: VllmConfig) -> list[str]:
             and not envs.VLLM_BATCH_INVARIANT
         ),
         # The executor shards attention heads across TP ranks.
-        "VLLM_DSV41_REPLICATE_MIXER and VLLM_TP_REPLICATION_PLAN unset": (
-            not envs.VLLM_DSV41_REPLICATE_MIXER and not tp_replication_planner.mode()
+        "VLLM_KNAPSACK_DSV41_MIXER and VLLM_KNAPSACK_PLAN unset": (
+            not envs.VLLM_KNAPSACK_DSV41_MIXER and not tp_replication_planner.mode()
         ),
         "DeepGEMM and NVLink multicast for the fused all-reduce + mHC": (
             supports_mhc_overlap(vllm_config) and supports_mhc_all_reduce(vllm_config)

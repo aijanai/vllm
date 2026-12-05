@@ -209,7 +209,7 @@ class DeepseekV4MegaAttnAttention(DeepseekV4FlashMLAAttention):
 
         tp_size = (
             1
-            if envs.VLLM_DSV41_REPLICATE_MIXER and not tp_replication_planner.mode()
+            if envs.VLLM_KNAPSACK_DSV41_MIXER and not tp_replication_planner.mode()
             else vllm_config.parallel_config.tensor_parallel_size
         )
         if n_heads % tp_size or n_groups % tp_size:

@@ -4,7 +4,7 @@
 
 Replicating a block (building it whole with disable_tp) drops the all-reduce after
 it, at the cost of more weight memory and more bytes read per step. Which layers are
-worth it depends on the links and the GPU, so under VLLM_TP_REPLICATION_PLAN=auto the
+worth it depends on the links and the GPU, so under VLLM_KNAPSACK_PLAN=auto the
 choice is made at model build time from measurements taken on this machine:
 
 1. Calibrate: time the TP all-reduce at the message sizes a decode step uses (in a
@@ -13,10 +13,10 @@ choice is made at model build time from measurements taken on this machine:
    all-reduce and the lowest bandwidth seen, so all ranks solve the same problem.
 3. Solve: 0/1 knapsack over the candidate blocks, gain = all-reduce time saved minus
    the extra weight read time, weight = extra bytes per rank, capacity = what is
-   left once the TP weights, the KV of VLLM_TP_REPLICATION_SESSIONS sessions and the
-   activations are counted (or VLLM_TP_REPLICATION_BUDGET_GIB, if sessions are 0).
+   left once the TP weights, the KV of VLLM_KNAPSACK_SESSIONS sessions and the
+   activations are counted (or VLLM_KNAPSACK_BUDGET_GIB, if sessions are 0).
 
-VLLM_TP_REPLICATION_PLAN can also name the layers ("dsa_attn:0-39,45;kind:...").
+VLLM_KNAPSACK_PLAN can also name the layers ("dsa_attn:0-39,45;kind:...").
 Unset, models keep their per-model replication switches.
 """
 
@@ -167,7 +167,7 @@ _budget_used: int = 0
 
 def mode() -> str:
     """Plan mode: empty (per-model switches), "auto", or an explicit layer spec."""
-    return envs.VLLM_TP_REPLICATION_PLAN.strip()
+    return envs.VLLM_KNAPSACK_PLAN.strip()
 
 
 def should_replicate(kind: str, layer_idx: int, legacy: bool) -> bool:
@@ -198,18 +198,18 @@ def memory_budget(
 ) -> int:
     """Extra weight bytes per rank that replication may spend.
 
-    With VLLM_TP_REPLICATION_SESSIONS = N > 0, the budget is what is left of the
+    With VLLM_KNAPSACK_SESSIONS = N > 0, the budget is what is left of the
     usable memory after the plain-TP weights (`weight_bytes` from the probe, else
     estimated from the checkpoint), the KV of N sessions of
-    VLLM_TP_REPLICATION_SESSION_TOKENS tokens (default max_model_len) at
+    VLLM_KNAPSACK_SESSION_TOKENS tokens (default max_model_len) at
     `kv_bytes_per_token` (all layers of the rank), and the reserve for
     activations, CUDA graphs and non-torch memory (`act_bytes` from the probe,
     else the lab estimate).
-    Otherwise it is VLLM_TP_REPLICATION_BUDGET_GIB.
+    Otherwise it is VLLM_KNAPSACK_BUDGET_GIB.
     """
-    sessions = envs.VLLM_TP_REPLICATION_SESSIONS
+    sessions = envs.VLLM_KNAPSACK_SESSIONS
     if sessions <= 0:
-        return int(envs.VLLM_TP_REPLICATION_BUDGET_GIB * 2**30)
+        return int(envs.VLLM_KNAPSACK_BUDGET_GIB * 2**30)
     cc, pc = vllm_config.cache_config, vllm_config.parallel_config
     util = cc.resolved_gpu_memory_utilization
     dev = torch.accelerator.current_device_index()
@@ -220,10 +220,7 @@ def memory_budget(
         else checkpoint_bytes(vllm_config)
         / (pc.tensor_parallel_size * pc.pipeline_parallel_size)
     )
-    tokens = (
-        envs.VLLM_TP_REPLICATION_SESSION_TOKENS
-        or vllm_config.model_config.max_model_len
-    )
+    tokens = envs.VLLM_KNAPSACK_SESSION_TOKENS or vllm_config.model_config.max_model_len
     draft_w, draft_kv = draft_memory(
         vllm_config, layer_kv_bytes_per_token, with_mtp_weights=weight_bytes is not None
     )
@@ -326,7 +323,7 @@ def check_after_profile(reserve_bytes: int, kv_available_bytes: int) -> None:
     if kv_available_bytes < _assumed["kv_bytes"]:
         logger.warning(
             "TP replication: %.2f GiB KV left, %d sessions x %d tokens need %.2f "
-            "GiB; lower VLLM_TP_REPLICATION_SESSIONS or the plan's budget.",
+            "GiB; lower VLLM_KNAPSACK_SESSIONS or the plan's budget.",
             kv_available_bytes / 2**30,
             _assumed["sessions"],
             _assumed["tokens"],
@@ -392,8 +389,8 @@ def checkpoint_bytes(vllm_config, mtp_only: bool = False) -> int:
     if index and index.get("metadata", {}).get("total_size"):
         return int(index["metadata"]["total_size"])
     raise ValueError(
-        "VLLM_TP_REPLICATION_SESSIONS needs the checkpoint size: no local "
-        "safetensors or index; run the probe or set VLLM_TP_REPLICATION_BUDGET_GIB."
+        "VLLM_KNAPSACK_SESSIONS needs the checkpoint size: no local "
+        "safetensors or index; run the probe or set VLLM_KNAPSACK_BUDGET_GIB."
     )
 
 
@@ -463,7 +460,7 @@ def apply_probe(cal: Calibration, vllm_config) -> None:
     result = tp_replication_probe.load_result(vllm_config)
     if result is None:
         logger.info(
-            "TP replication: no probe result (VLLM_TP_REPLICATION_PROBE_RESULT); "
+            "TP replication: no probe result (VLLM_KNAPSACK_PROBE_RESULT); "
             "activations estimated and gains modeled."
         )
         return
@@ -496,7 +493,7 @@ _objective = "decode step"
 
 def _apply_probe_gains(cal: Calibration, result: dict, vllm_config) -> None:
     """Per-layer gain and fixed cost from the probe, per request when
-    VLLM_TP_REPLICATION_ISL/OSL say what a request is, else per decode step.
+    VLLM_KNAPSACK_ISL/OSL say what a request is, else per decode step.
 
     A request = ceil(ISL / max_num_batched_tokens) prefill chunks + OSL decode
     steps. Replicating any layer turns the canonical sparse top-k on and ShardQ
@@ -540,23 +537,23 @@ def _apply_probe_gains(cal: Calibration, result: dict, vllm_config) -> None:
 
     g_dec, c_dec = phase(result["step_s"], "decode step")
     g_pf, c_pf = phase(result.get("prefill_s"), "prefill chunk")
-    isl, osl = envs.VLLM_TP_REPLICATION_ISL, envs.VLLM_TP_REPLICATION_OSL
+    isl, osl = envs.VLLM_KNAPSACK_ISL, envs.VLLM_KNAPSACK_OSL
     if isl or osl:
         mbt = result.get("mbt") or vllm_config.scheduler_config.max_num_batched_tokens
         chunks = math.ceil(isl / mbt) if isl and result.get("prefill_s") else 0
         # Under speculative decoding a step verifies 1 + k tokens per request
         # (as the probe measured it) and emits 1 + the accepted ones.
-        accept = envs.VLLM_TP_REPLICATION_SPEC_ACCEPT
+        accept = envs.VLLM_KNAPSACK_SPEC_ACCEPT
         if result.get("verify_tokens", 1) > 1 and accept <= 0:
             logger.warning(
                 "TP replication: speculative decoding without "
-                "VLLM_TP_REPLICATION_SPEC_ACCEPT; assuming no draft token accepted."
+                "VLLM_KNAPSACK_SPEC_ACCEPT; assuming no draft token accepted."
             )
         steps = osl / (1 + max(accept, 0.0))
         _objective = f"request ({chunks} prefill chunks + {steps:.0f} decode steps)"
     else:
         chunks, steps = 0, 1
-        _objective = "decode step (no VLLM_TP_REPLICATION_ISL/OSL)"
+        _objective = "decode step (no VLLM_KNAPSACK_ISL/OSL)"
     cal.layer_gain_s = chunks * g_pf + steps * g_dec
     cal.fixed_cost_s = chunks * c_pf + steps * c_dec
     logger.info(
